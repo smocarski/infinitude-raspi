@@ -250,6 +250,30 @@ Mojo::IOLoop->recurring(60 => sub {
     app->log->warn(sprintf 'Thermostat has not polled for %dm', $gap / 60);
 });
 
+# Event loop watchdog. On 2026-10-21 the loop stopped for 2h14m (the log goes
+# silent between a status request and its "Saving status", then MQTT reports
+# no traffic for 8060s), and on 10-22 it stopped and never came back. Both
+# times the container stayed "Up": a hung process is still a running one, so
+# `restart: always` never fired, and the broker's last will said offline for
+# hours until someone restarted it by hand.
+#
+# Every tick pushes the alarm out again, so it only goes off once the loop has
+# stopped servicing timers. It is armed from the loop, never at load, so a
+# one-shot command (`./infinitude routes`) can't trip it. No SIGALRM handler on
+# purpose: a Perl handler runs only when Perl gets control back, which is the
+# one thing a stalled process doesn't do. The default action ends it from the
+# kernel side; the entrypoint's shell then exits, Docker restarts the
+# container, and `docker logs` shows "Alarm clock" (exit status 142). A process
+# stuck in uninterruptible disk I/O dies the moment that I/O returns, not
+# before - nothing in userspace can do better than that.
+#
+# WATCHDOG_SECONDS=0 disables it, for running under a debugger.
+my $watchdog = $ENV{WATCHDOG_SECONDS} // 180;
+if ($watchdog > 0) {
+    Mojo::IOLoop->recurring(1 => sub { alarm $watchdog });
+    app->log->info("Watchdog: restarting if the event loop stalls for ${watchdog}s");
+}
+
 # --- MQTT command wiring ---
 
 if ($mqtt->enabled) {

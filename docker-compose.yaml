@@ -26,3 +26,10 @@ services:
 #    devices:
 #      - /dev/ttyUSB0:/dev/ttyUSB0
     restart: always
+    # json-file never rotates by default, and at debug level a stuck Carrier
+    # push writes ~20 lines a minute to the same SD card the state cache lives on.
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

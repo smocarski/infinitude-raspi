@@ -33,13 +33,17 @@ package MockUA {
         push @{ $self->{posts} }, { url => $url, %$body };
         return Mojo::Promise->new->reject("mock failure\n") if $self->{fail};
         my $name = ($body->{query} // '') =~ /mutation (\w+)/ ? $1 : 'assistedLogin';
-        return Mojo::Promise->new->resolve(MockTx->new(MockRes->new($name)));
+        # status => { mutationName => [code, body] } answers that one mutation
+        # with an HTTP error; everything else succeeds.
+        my $err = ($self->{status} // {})->{$name};
+        return Mojo::Promise->new->resolve(MockTx->new(MockRes->new($name, @{ $err // [] })));
     }
 }
 package MockRes {
-    sub new { bless { n => $_[1] }, $_[0] }
-    sub is_success { 1 }
-    sub code       { 200 }
+    sub new { bless { n => $_[1], code => $_[2] // 200, body => $_[3] // '' }, $_[0] }
+    sub is_success { $_[0]{code} < 400 }
+    sub code       { $_[0]{code} }
+    sub body       { $_[0]{body} }
     sub json {
         my $s = shift;
         return { data => { assistedLogin => { success => 1, data => {
@@ -77,6 +81,20 @@ sub make {
     );
     return ($c, $ua, $store);
 }
+
+# Captures what the module logs, so tests can assert on what an operator sees.
+package MockLog {
+    sub new { bless { lines => [] }, shift }
+    sub AUTOLOAD {
+        our $AUTOLOAD;
+        my ($self, $msg) = @_;
+        (my $level = $AUTOLOAD) =~ s/.*:://;
+        return if $level eq 'DESTROY';
+        push @{ $self->{lines} }, [ $level, $msg ];
+    }
+    sub errors { [ map { $_->[1] } grep { $_->[0] eq 'error' } @{ shift->{lines} } ] }
+}
+package main;
 
 # Let queued promise callbacks run. Nothing does real I/O.
 sub settle { Mojo::IOLoop->one_tick for 1 .. 60 }
@@ -197,6 +215,92 @@ subtest 'config_digest normalises Carrier float formatting' => sub {
     is($a, $b, '78.0 and 78 hash identically');
     isnt($a, $d, 'a genuine difference still differs');
     is(Infinitude::Carrier->config_digest(undef), '', 'undef is tolerated');
+};
+
+subtest 'a 4xx is final: logged with its body, dropped, never re-sent' => sub {
+    my ($c, $ua) = make();
+    my $log = MockLog->new;
+    $c->{log} = $log;
+    $ua->{status} = { updateInfinityZoneActivity =>
+        [ 400, '{"message":"htsp must be below clsp by the deadband"}' ] };
+    $c->mark_dirty($_) for qw/mode zone_1_hold zone_1_setpoint zone_2_hold/;
+    $c->tick;
+    settle();
+
+    my @sent = map { $_->{query} =~ /mutation (\w+)/ } @{ $ua->mutations };
+    is(scalar(grep { $_ eq 'updateInfinityZoneActivity' } @sent), 1,
+        'the refused mutation was tried once');
+    my ($line) = grep { /refused/ } @{ $log->errors };
+    like($line, qr/HTTP 400/, 'status logged');
+    like($line, qr/deadband/, 'Carrier\'s reason logged');
+    like($line, qr/zone_1_setpoint/, 'the key is named');
+    ok(!$c->{dirty}{zone_1_setpoint}, 'refused key dropped');
+    ok(!$c->{dirty}{mode} && !$c->{dirty}{zone_1_hold}, 'accepted keys not re-sent');
+    ok($c->{dirty}{zone_2_hold}, 'the key that never ran is still queued');
+    ok(!$c->{retry_at}, 'a refusal is not an outage: no backoff');
+
+    # The rest goes on the next tick, and the refused one never again.
+    $ua->{posts} = [];
+    $c->tick;
+    settle();
+    @sent = map { $_->{query} =~ /mutation (\w+)/ } @{ $ua->mutations };
+    is_deeply(\@sent, ['updateInfinityZoneConfig'], 'only the unsent key went');
+    ok(!$c->has_pending, 'queue empty, so pulls are accepted again');
+};
+
+subtest 'a 5xx backs off, doubling, and success resets it' => sub {
+    my ($c, $ua) = make(carrier_min_interval => 0);
+    $c->{log} = MockLog->new;
+    $ua->{status} = { updateInfinityConfig => [ 503, 'busy' ] };
+    $c->mark_dirty('mode');
+
+    $c->tick; settle();
+    is($c->{failures}, 1, 'one failure counted');
+    my $first = $c->{retry_at} - time;
+    ok($first > 0 && $first <= 10, "first wait is the base ($first s)");
+    ok($c->{dirty}{mode}, 'still queued');
+
+    $ua->{posts} = [];
+    $c->tick; settle();
+    is(scalar @{ $ua->mutations }, 0, 'nothing sent while backing off');
+
+    $c->{retry_at} = 0;    # time passes
+    $c->tick; settle();
+    my $second = $c->{retry_at} - time;
+    ok($second > $first, "second wait is longer ($second s)");
+
+    $c->{failures} = 40;   # far past the cap
+    $c->{retry_at} = 0;
+    $c->tick; settle();
+    ok($c->{retry_at} - time <= $Infinitude::Carrier::BACKOFF_CAP, 'capped');
+
+    delete $ua->{status};
+    $c->{retry_at} = 0;
+    $c->tick; settle();
+    ok(!$c->{failures} && !$c->{retry_at} && !$c->{failing_since}, 'success resets');
+    ok(!$c->has_pending, 'nothing left queued');
+};
+
+subtest 'a long-failing queue stops holding off pulls' => sub {
+    my ($c, $ua) = make();
+    $c->{log} = MockLog->new;
+    $ua->{status} = { updateInfinityConfig => [ 503, '' ] };
+    $c->mark_dirty('mode');
+    $c->tick; settle();
+    ok($c->has_pending, 'pending while the outage is young');
+    $c->{failing_since} = time - $Infinitude::Carrier::GIVE_WAY_AFTER - 1;
+    ok(!$c->has_pending, 'gives way once it has failed long enough');
+    ok($c->{dirty}{mode}, 'but the work is still queued for when Carrier returns');
+};
+
+subtest 'a 401 is retried, with a fresh login' => sub {
+    my ($c, $ua) = make();
+    $c->{log} = MockLog->new;
+    $ua->{status} = { updateInfinityConfig => [ 401, '' ] };
+    $c->mark_dirty('mode');
+    $c->tick; settle();
+    ok($c->{dirty}{mode}, 'requeued, not dropped');
+    ok(!$c->{token}, 'token discarded so the next attempt logs in');
 };
 
 done_testing();

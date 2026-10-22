@@ -30,6 +30,23 @@ our $GQL_URL   = 'https://dataservice.infinity.iot.carrier.com/graphql';
 our $SSO_URL   = 'https://sso.carrier.com/oauth2/default/v1/token';
 our $CLIENT_ID = '0oa1ce7hwjuZbfOMB4x7';
 
+# Retry policy. On 2026-10-21 one setpoint mutation got HTTP 400 and the whole
+# five-mutation batch was re-sent every ~11s for hours: no backoff, no cap, no
+# record of why Carrier refused, and has_pending stuck true, so every pull from
+# Carrier was thrown away as "local changes still pending" too.
+#
+# A 4xx (other than 401) is Carrier saying no; asking again changes nothing,
+# so that key is dropped. Anything else - transport errors, 5xx, a 401 that a
+# fresh login may cure - backs off exponentially up to this cap.
+our $BACKOFF_CAP = 15 * 60;
+# After failing this long, the queue stops holding off pulls. Carrier's state
+# then lands in systems.xml, and since every push reads current truth from
+# systems.xml, the next retry sends back what Carrier already has - so a
+# long outage resolves itself instead of locking the pull path forever.
+our $GIVE_WAY_AFTER = 30 * 60;
+# Enough of a refused response to say why, without logging a whole page.
+our $BODY_LOG_MAX = 500;
+
 my %MUTATION = (
     updateInfinityConfig =>
         'mutation updateInfinityConfig($input: InfinityConfigInput!)'
@@ -194,10 +211,11 @@ sub tick {
     # Quiet period: coalesce a burst of edits into one write.
     return if $now - $self->{last_change} < $self->{push_delay};
     # Floor between pushes so a runaway automation can't hammer Carrier.
-    if ($now - $self->{last_push} < $self->{min_interval}) {
-        $self->_log(debug => 'Carrier cloud: push deferred by min_interval');
-        return;
-    }
+    # Silent: at debug level this line alone was a third of the log while a
+    # push was failing.
+    return if $now - $self->{last_push} < $self->{min_interval};
+    # Backing off after a transient failure.
+    return if $now < ($self->{retry_at} // 0);
 
     my $seq  = $self->{seq};
     my @keys = sort keys %{ $self->{dirty} };
@@ -217,20 +235,53 @@ sub tick {
     # Chained, never parallel. Ordering is then guaranteed by construction.
     # Note `for my $m`: a statement-modifier `for` would alias the global $_,
     # which has long since moved on by the time a promise actually resolves.
+    # $done counts the mutations Carrier accepted, so a failure knows which
+    # one failed and which never ran.
+    my $done = 0;
     my $p = Mojo::Promise->resolve;
     for my $m (@muts) {
-        $p = $p->then(sub { $self->_mutate_p(@$m) });
+        $p = $p->then(sub { $self->_mutate_p($m->[0], $m->[1]) })
+               ->then(sub { $done++ });
     }
 
     $p->then(sub {
         $self->_log(info => 'Carrier cloud: push complete');
         $self->_record_pushed_hash;
+        delete @{$self}{qw/failures retry_at failing_since/};
     })->catch(sub {
         my $err = shift // 'unknown error';
-        chomp $err;
         # Local state is already correct; this only means Carrier is behind.
-        $self->_log(error => "Carrier cloud push failed: $err");
-        $self->{dirty}{$_} = 1 for @keys;
+        # Keys whose mutations succeeded are not re-sent.
+        my ($failed, @unsent) = @muts[$done .. $#muts];
+        my %requeue = map { $_->[2] => 1 } @unsent;
+        my $why = ref $err eq 'HASH' ? $err->{message} : do { chomp $err; $err };
+        unless ($failed) {
+            # Every mutation landed; only the bookkeeping after them threw.
+            $self->_log(error => "Carrier cloud: pushed, but recording it failed: $why");
+            return;
+        }
+
+        if (ref $err eq 'HASH' and $err->{permanent}) {
+            # Dropping it means Carrier's value stands: the next pull brings it
+            # back down to the thermostat. That is the honest outcome of a
+            # refusal - better than a local value Carrier will never accept.
+            $self->_log(error => "Carrier cloud refused $failed->[0] for '$failed->[2]',"
+                . " dropping it (Carrier's value stands): $why");
+            # Nothing was wrong with the connection, so the rest go at once.
+            delete $requeue{ $failed->[2] };
+        }
+        else {
+            $requeue{ $failed->[2] } = 1;
+            my $n = ++$self->{failures};
+            # min_interval may be 0 ("no floor"); backoff still needs a base.
+            my $wait = ($self->{min_interval} || 10) * 2 ** ($n - 1);
+            $wait = $BACKOFF_CAP if $wait > $BACKOFF_CAP;
+            $self->{retry_at} = time + $wait;
+            $self->{failing_since} //= $now;
+            $self->_log(error => "Carrier cloud push failed ($failed->[0]):"
+                . " $why; retry $n in ${wait}s");
+        }
+        $self->{dirty}{$_} = 1 for keys %requeue;
     })->finally(sub {
         $self->{inflight} = 0;
         if ($self->{seq} != $seq) {
@@ -289,7 +340,7 @@ sub _mutations_for {
     for my $key (@keys) {
         if ($key eq 'mode') {
             my $mode = _v($xml->system->config->mode);
-            push @out, [ updateInfinityConfig => { serial => $serial, mode => $mode } ]
+            push @out, [ updateInfinityConfig => { serial => $serial, mode => $mode }, $key ]
                 if $mode ne '';
         }
         elsif (my ($z, $what) = $key =~ /^zone_(\d+)_(setpoint|fan)$/) {
@@ -309,7 +360,7 @@ sub _mutations_for {
                 next if $fan eq '';
                 $input{fan} = $fan;
             }
-            push @out, [ updateInfinityZoneActivity => \%input ];
+            push @out, [ updateInfinityZoneActivity => \%input, $key ];
         }
         elsif (my ($hz) = $key =~ /^zone_(\d+)_hold$/) {
             my $zone = $xml->system->config->zones->zone->[$hz - 1] or next;
@@ -319,7 +370,7 @@ sub _mutations_for {
                 hold         => _v($zone->hold),
                 holdActivity => _v($zone->holdActivity),
                 otmr         => (_v($zone->otmr) eq '' ? undef : _v($zone->otmr)),
-            } ];
+            }, $key ];
         }
         else {
             # set_zone_hold accepts 'wholeHouse', which has no Carrier zoneId.
@@ -348,9 +399,32 @@ sub _mutate_p {
         my $tx   = shift;
         my $res  = $tx->res;
         my $json = $res->json;
-        die "HTTP " . ($res->code // 0) . "\n" unless $res->is_success;
-        die 'GraphQL: ' . encode_json($json->{errors}) . "\n"
-            if $json && $json->{errors};
+        unless ($res->is_success) {
+            my $code = $res->code // 0;
+            my $body = $res->body // '';
+            $body =~ s/\s+/ /g;
+            $body = substr($body, 0, $BODY_LOG_MAX) . '...' if length $body > $BODY_LOG_MAX;
+            # A hashref so tick can tell "Carrier said no" from "couldn't ask".
+            # 401 is a token problem, and the next attempt logs in afresh.
+            if ($code == 401) {
+                delete $self->{token};
+            }
+            die {
+                permanent => ($code >= 400 && $code < 500 && $code != 401) ? 1 : 0,
+                message   => "HTTP $code" . (length $body ? " $body" : '')
+                    . ' for ' . encode_json($input),
+            };
+        }
+        # A GraphQL error is usually a validation answer about this input, so
+        # as final as a 4xx - unless it is about the session, which a fresh
+        # login can cure.
+        if ($json && $json->{errors}) {
+            my $errors = encode_json($json->{errors});
+            my $auth   = $errors =~ /unauthori[sz]ed|unauthenticated|token|expired/i;
+            delete $self->{token} if $auth;
+            die { permanent => $auth ? 0 : 1, message => "GraphQL: $errors for "
+                . encode_json($input) };
+        }
         my $etag = eval { $json->{data}{$name}{etag} };
         $self->_log(info => "Carrier cloud $name ok" . ($etag ? " etag=$etag" : ''));
         return 1;
@@ -456,6 +530,9 @@ sub _record_pushed_hash {
 sub has_pending {
     my $self = shift;
     return 0 unless $self->{enabled};
+    # A queue that has failed for $GIVE_WAY_AFTER no longer holds off pulls.
+    return 0 if $self->{failing_since}
+        and time - $self->{failing_since} > $GIVE_WAY_AFTER;
     return ($self->{inflight} or %{ $self->{dirty} }) ? 1 : 0;
 }
 
