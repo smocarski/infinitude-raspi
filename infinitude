@@ -230,6 +230,11 @@ my $carrier = Infinitude::Carrier->new(
 $inf = Infinitude->new(
     store => $store, mqtt => $mqtt, sam => $sam, carrier => $carrier);
 
+if (my @fixed = $inf->repair_forever_holds) {
+    app->log->warn('Repaired otmr "forever" to an empty (indefinite) hold on zone(s) '
+        . join(', ', @fixed));
+}
+
 $carrier->start if $carrier->enabled;
 
 app->log->info(sprintf 'Infinitude starting: mode=%s loglevel=%s pass_reqs=%s mqtt=%s carrier_push=%s',
@@ -324,7 +329,13 @@ if ($mqtt->enabled) {
             } elsif ($preset =~ /^(home|away|sleep|wake)$/) {
                 ($hold, $activity, $until) = ('on', $preset, qtr_hr());
             } elsif ($preset eq 'hold') {
-                ($hold, $activity, $until) = ('on', 'manual', 'forever');
+                # Indefinite is an EMPTY otmr - what the thermostat itself
+                # writes (every captured config: <otmr/>, never "forever") and
+                # what /api/:zone_id/hold already sends. The literal string
+                # "forever" went to Carrier as otmr:"forever", and after every
+                # MQTT hold the old setpoints came back 2-19 min later
+                # (Bouldery, 0 of 7 held, 2026-11-25..28).
+                ($hold, $activity, $until) = ('on', 'manual', {});
             } elsif ($preset eq 'hold_until') {
                 ($hold, $activity, $until) = ('on', 'manual', qtr_hr((localtime)[2] + 1));
             }

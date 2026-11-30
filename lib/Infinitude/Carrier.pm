@@ -18,6 +18,7 @@ use warnings;
 use feature ':5.10';
 
 use Mojo::JSON qw/encode_json/;
+use Scalar::Util qw/blessed/;
 use Mojo::UserAgent;
 use Mojo::IOLoop;
 use Mojo::Promise;
@@ -115,6 +116,15 @@ sub _v {
     return '' unless defined $val;
     $val = $val->[0] if ref($val) eq 'ARRAY' && @$val == 1;
     return '' if ref($val) eq 'HASH' && !keys %$val;
+    # An empty element (<otmr/>, an empty <holdActivity/>) comes back from
+    # XML::Simple::Minded's accessors as a node wrapping an empty hash, not a
+    # plain hash - and stringifies as a whole document, '<?xml ...?><opt/>'.
+    # Without this, every indefinite hold pushed that string to Carrier as its
+    # otmr instead of null. Text leaves ("15:45", "on") are plain scalars.
+    if (blessed($val) && $val->isa('XML::Simple::Minded')) {
+        my $struc = $val->_struc;
+        return '' if !defined $struc or (ref $struc and !%$struc);
+    }
     return "$val";
 }
 

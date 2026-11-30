@@ -303,4 +303,78 @@ subtest 'a 401 is retried, with a fresh login' => sub {
     ok(!$c->{token}, 'token discarded so the next attempt logs in');
 };
 
+# --- indefinite holds: an empty otmr, never the string "forever" ------------
+#
+# MQTT `preset/cmd hold` used to store <otmr>forever</otmr> and push
+# otmr:"forever" to Carrier. Every captured thermostat config encodes an
+# indefinite hold as <otmr/>, and at Bouldery every MQTT hold reverted to
+# Carrier's old values 2-19 min later (0 of 7 held, 2026-11-25..28).
+
+use Infinitude;
+use XML::Simple::Minded;
+
+sub zone1 {
+    my $store = shift;
+    return XML::Simple::Minded->new($store->get('systems.xml'))
+        ->system->config->zones->zone->[0];
+}
+
+sub set_zone1_otmr {
+    my ($store, $otmr) = @_;
+    my $xml = XML::Simple::Minded->new($store->get('systems.xml'));
+    my $zone = $xml->system->config->zones->zone->[0];
+    $zone->hold(['on']);
+    $zone->holdActivity(['manual']);
+    $zone->otmr([$otmr]);
+    $store->set('systems.xml', "$xml");
+}
+
+subtest 'a "forever" hold is stored and pushed as an empty otmr' => sub {
+    my ($c, $ua, $store) = make();
+    my $inf = Infinitude->new(store => $store, carrier => $c);
+    $inf->set_zone_hold(1, 'on', 'manual', 'forever');
+
+    my $zone = zone1($store);
+    is(Infinitude::Carrier::_v($zone->hold), 'on', 'hold on');
+    is(Infinitude::Carrier::_v($zone->holdActivity), 'manual', 'manual activity');
+    is(Infinitude::Carrier::_v($zone->otmr), '', 'otmr empty');
+    unlike($store->get('systems.xml'), qr{<otmr>forever</otmr>}i,
+        'the literal string never reaches systems.xml');
+
+    ok($c->{dirty}{zone_1_hold}, 'queued for Carrier');
+    my ($m) = $c->_mutations_for('zone_1_hold');
+    is($m->[0], 'updateInfinityZoneConfig', 'zone config mutation');
+    ok(exists $m->[1]{otmr} && !defined $m->[1]{otmr}, 'otmr pushed as null');
+};
+
+subtest 'a timed hold keeps its time' => sub {
+    my ($c, $ua, $store) = make();
+    my $inf = Infinitude->new(store => $store, carrier => $c);
+    $inf->set_zone_hold(1, 'on', 'manual', '15:45');
+    my ($m) = $c->_mutations_for('zone_1_hold');
+    is($m->[1]{otmr}, '15:45', 'a real expiry is untouched');
+};
+
+subtest 'a stored "forever" is repaired on startup and re-queued' => sub {
+    my ($c, $ua, $store) = make();
+    set_zone1_otmr($store, 'forever');
+    like($store->get('systems.xml'), qr{<otmr>forever</otmr>}, 'seeded the bad value');
+
+    my $inf = Infinitude->new(store => $store, carrier => $c);
+    is_deeply([ $inf->repair_forever_holds ], ['1'], 'zone 1 repaired');
+    is(Infinitude::Carrier::_v(zone1($store)->otmr), '', 'otmr now empty');
+    is(Infinitude::Carrier::_v(zone1($store)->hold), 'on', 'still held');
+    ok($c->{dirty}{zone_1_hold}, 'repaired hold queued for Carrier');
+    is_deeply([ $inf->repair_forever_holds ], [], 'idempotent');
+};
+
+subtest 'repair leaves timed holds alone' => sub {
+    my ($c, $ua, $store) = make();
+    set_zone1_otmr($store, '15:45');
+    my $inf = Infinitude->new(store => $store, carrier => $c);
+    is_deeply([ $inf->repair_forever_holds ], [], 'nothing to repair');
+    is(Infinitude::Carrier::_v(zone1($store)->otmr), '15:45', 'expiry kept');
+    ok(!$c->{dirty}{zone_1_hold}, 'nothing queued');
+};
+
 done_testing();

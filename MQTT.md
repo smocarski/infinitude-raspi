@@ -269,9 +269,10 @@ Consequences:
   minute rounded to the nearest 15. At 14:07 the hold expires at 15:00; at
   14:23 it expires at 15:15. You cannot choose a different expiry over MQTT.
 - To make a setpoint change permanent, publish the setpoint first and then
-  publish `hold` to `<base>/zone/<N>/preset/cmd`, which rewrites `otmr` to
-  `forever`. Order matters — doing it the other way round lets the setpoint
-  command overwrite the permanent hold with a timed one.
+  publish `hold` to `<base>/zone/<N>/preset/cmd`, which clears `otmr` (an
+  empty `<otmr/>` is how the thermostat itself writes "no expiry"). Order
+  matters — doing it the other way round lets the setpoint command overwrite
+  the permanent hold with a timed one.
 - To hand the zone back to its schedule, publish `schedule` to
   `<base>/zone/<N>/preset/cmd`.
 
@@ -312,7 +313,7 @@ This is the only way to control hold/schedule behaviour over MQTT.
 |---|---|---|---|---|
 | `schedule` | `off` | *(empty)* | *(cleared)* | Resume the programmed schedule |
 | `none` | `off` | *(empty)* | *(cleared)* | Identical to `schedule` |
-| `hold` | `on` | `manual` | `forever` | Permanent hold at the manual setpoints |
+| `hold` | `on` | `manual` | *(empty — no expiry)* | Permanent hold at the manual setpoints |
 | `hold_until` | `on` | `manual` | next hour, quarter-rounded | Timed hold at the manual setpoints |
 | `home` | `on` | `home` | **now**, quarter-rounded | Hold the `home` activity |
 | `away` | `on` | `away` | **now**, quarter-rounded | Hold the `away` activity |
@@ -320,6 +321,16 @@ This is the only way to control hold/schedule behaviour over MQTT.
 | `wake` | `on` | `wake` | **now**, quarter-rounded | Hold the `wake` activity |
 
 Any other payload is silently ignored.
+
+> **Fixed in this fork: `hold` used to store the literal string `forever`.**
+> Neither the thermostat nor Carrier's cloud uses that word: every captured
+> thermostat config writes an indefinite hold as `<otmr/>`. With Carrier push
+> enabled, `otmr:"forever"` went to Carrier, and at one house every MQTT hold
+> was back on the previous setpoints 2–19 minutes later (0 of 7 held), while
+> `preset/state` still read `hold`. `hold` now writes an empty `otmr`, a
+> `forever` passed to `set_zone_hold` by any caller is normalised to empty, and
+> a `forever` already stored in `systems.xml` is repaired (and re-pushed) at
+> startup, logged as `Repaired otmr "forever"…`.
 
 > **Known wart — the four named activity presets expire immediately.** For
 > `home`, `away`, `sleep`, and `wake`, the expiry time is computed by rounding
@@ -360,7 +371,9 @@ Useful when reconciling your controller's state with reality:
 - If the zone's `hold` is `on`:
   - and the held activity is `manual`:
     - with a real expiry time → `hold_until`
-    - with `forever` or no expiry → `hold`
+    - with no expiry (empty `otmr`) → `hold`. A legacy `forever` also reads
+      `hold`, which is how a hold that was about to be reverted could look
+      permanent here.
   - and the held activity is named (`home`/`away`/`sleep`/`wake`) → that name,
     regardless of expiry.
 - If `hold` is `off`: the zone's *currently running* scheduled activity is

@@ -89,6 +89,9 @@ sub set_zone_fan {
 
 sub set_zone_hold {
     my ($self, $zone_id, $hold, $activity, $until) = @_;
+    # "forever" is a caller's word, not a wire value: the thermostat encodes an
+    # indefinite hold as an empty otmr, and so must anything we store or push.
+    $until = {} if _is_forever($until);
     $self->modify_system(sub {
         my $xml = shift;
         my $zone;
@@ -102,6 +105,36 @@ sub set_zone_hold {
         $zone->otmr([$until]);
     });
     $self->{carrier}->mark_dirty("zone_${zone_id}_hold") if $self->{carrier};
+}
+
+sub _is_forever {
+    my $v = shift;
+    return defined $v && !ref $v && lc($v) eq 'forever';
+}
+
+# A systems.xml written before set_zone_hold normalised "forever" still holds
+# the bad string, and is served to the thermostat and pushed to Carrier as is.
+# Rewrite it to an empty otmr and queue each repaired zone's hold for Carrier,
+# so the deployed instance heals on restart rather than on the next hold.
+# Returns the repaired zone ids.
+sub repair_forever_holds {
+    my $self = shift;
+    return () unless $self->{store}->get('systems.xml');
+    my @fixed;
+    $self->modify_system(sub {
+        my $xml = shift;
+        my $zones = $xml->system->config->zones->zone;
+        $zones = [$zones] unless ref($zones) eq 'ARRAY';
+        for my $zone (@$zones) {
+            next unless _is_forever($zone->otmr . '');
+            $zone->otmr([{}]);
+            push @fixed, $zone->id . '';
+        }
+    });
+    if ($self->{carrier}) {
+        $self->{carrier}->mark_dirty("zone_${_}_hold") for @fixed;
+    }
+    return @fixed;
 }
 
 sub _qtr_hr {
