@@ -128,7 +128,17 @@ sub _v {
     return "$val";
 }
 
-sub _num { my $v = _v(shift); return $v eq '' ? undef : 0 + $v }
+# Carrier's GraphQL types htsp/clsp as String. A JSON number is refused with
+# HTTP 400 "String cannot represent a non string value: 58" (boulderpi,
+# 2026-12-01) - and a refused setpoint is dropped, so Carrier's old value came
+# back down on the next pull: every lab setback reverted. Send the text form
+# the thermostat and Carrier use themselves ("68.0"), built by sprintf so
+# Mojo::JSON quotes it rather than sniffing it as a number.
+sub _temp {
+    my $v = _v(shift);
+    return undef if $v eq '';
+    return sprintf('%.1f', $v);
+}
 
 # --------------------------------------------------------------- dirty tracking
 
@@ -361,8 +371,8 @@ sub _mutations_for {
             }
             my %input = (serial => $serial, zoneId => "$z", activityType => 'manual');
             if ($what eq 'setpoint') {
-                $input{htsp} = _num($a->htsp);
-                $input{clsp} = _num($a->clsp);
+                $input{htsp} = _temp($a->htsp);
+                $input{clsp} = _temp($a->clsp);
                 next unless defined $input{htsp} or defined $input{clsp};
             }
             else {

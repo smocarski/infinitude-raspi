@@ -8,6 +8,7 @@ use Test::More;
 use CHI;
 use File::Temp qw/tempdir/;
 use Mojo::IOLoop;
+use Mojo::JSON ();
 use Mojo::Promise;
 use Path::Tiny;
 
@@ -106,6 +107,14 @@ subtest 'disabled without credentials' => sub {
     ok(!$c->has_pending, 'mark_dirty is a no-op when disabled');
 };
 
+subtest 'setpoints are sent as Carrier text' => sub {
+    # MQTT writes "58"; the thermostat writes "68.0". Both go out as "N.N".
+    is(Infinitude::Carrier::_temp('58'),   '58.0', 'integer text gains .0');
+    is(Infinitude::Carrier::_temp(['68.0']), '68.0', 'Carrier text unchanged');
+    is(Infinitude::Carrier::_temp('21.5'), '21.5', 'half degrees kept');
+    is(Infinitude::Carrier::_temp(''),     undef,  'empty is undef');
+};
+
 subtest 'mutations built from systems.xml' => sub {
     my ($c) = make();
     my @m = $c->_mutations_for(qw/mode zone_1_setpoint zone_1_fan zone_1_hold/);
@@ -119,8 +128,12 @@ subtest 'mutations built from systems.xml' => sub {
     is($sp->[0], 'updateInfinityZoneActivity', 'setpoint uses zone activity');
     is($sp->[1]{activityType}, 'manual', 'activityType is manual');
     is($sp->[1]{zoneId}, '1', 'zoneId is the 1-based index');
-    like($sp->[1]{htsp}, qr/^\d+$/, 'htsp is numeric');
-    like($sp->[1]{clsp}, qr/^\d+$/, 'clsp is numeric');
+    like($sp->[1]{htsp}, qr/^\d+\.\d$/, 'htsp is Carrier text, e.g. 68.0');
+    like($sp->[1]{clsp}, qr/^\d+\.\d$/, 'clsp is Carrier text, e.g. 80.0');
+    # Carrier's schema types these as String and refuses a JSON number (400).
+    my $wire = Mojo::JSON::encode_json($sp->[1]);
+    like($wire, qr/"htsp":"\d+\.\d"/, 'htsp goes on the wire quoted');
+    like($wire, qr/"clsp":"\d+\.\d"/, 'clsp goes on the wire quoted');
 
     my ($hold) = grep { $_->[0] eq 'updateInfinityZoneConfig' } @m;
     is($hold->[1]{hold}, 'off', 'hold read from the zone');
